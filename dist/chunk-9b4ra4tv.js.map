@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "sources": ["../src/util/random.ts"],
+  "sourcesContent": [
+    "/**\n * @fileoverview Random-token helpers built on the Workers CSPRNG.\n *\n * Client ids, correlation nonces, and inbox names need unpredictable values. These wrap\n * `crypto.getRandomValues` (always available on the Workers runtime) so the library never\n * reaches for `Math.random`, and keep the \"N random bytes rendered as hex\" idiom in one place\n * instead of the copies scattered across the NATS and MQTT modules.\n *\n * @author Gregory Mitchell\n * @since 1.0.3\n */\nimport { toHex } from './encoding.js';\n\n/**\n * Returns a random lowercase hex string of `byteLength` random bytes.\n *\n * @param byteLength - How many random bytes to draw; defaults to 8 (16 hex characters).\n * @returns The hex-encoded random value.\n * @since 1.0.3\n * @example\n * ```typescript\n * import { randomHex } from 'edgeport/util';\n *\n * const nonce = randomHex(); // 16 hex chars from 8 random bytes\n * ```\n */\nexport function randomHex(byteLength = 8): string {\n\tconst bytes = new Uint8Array(byteLength);\n\tcrypto.getRandomValues(bytes);\n\treturn toHex(bytes);\n}\n\n/**\n * Returns a random identifier of the form `${prefix}-${randomHex}`.\n *\n * @param prefix - A stable prefix (e.g. a protocol or app name).\n * @param byteLength - How many random bytes to append as hex; defaults to 8.\n * @returns The prefixed random id.\n * @since 1.0.3\n * @example\n * ```typescript\n * import { randomId } from 'edgeport/util';\n *\n * const clientId = randomId('edgeport'); // e.g. 'edgeport-3f9a...'\n * ```\n */\nexport function randomId(prefix: string, byteLength = 8): string {\n\treturn `${prefix}-${randomHex(byteLength)}`;\n}\n"
+  ],
+  "mappings": ";;;;;AA0BO,SAAS,UAAS,CAAC,aAAa,GAAW;AAAA,EACjD,MAAM,QAAQ,IAAI,WAAW,UAAU;AAAA,EACvC,OAAO,gBAAgB,KAAK;AAAA,EAC5B,OAAO,OAAM,KAAK;AAAA;AAiBZ,SAAS,SAAQ,CAAC,QAAgB,aAAa,GAAW;AAAA,EAChE,OAAO,GAAG,UAAU,WAAU,UAAU;AAAA;",
+  "debugId": "8086E0763584A48864756E2164756E21",
+  "names": []
+}

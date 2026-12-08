@@ -1,0 +1,595 @@
+/**
+ * @fileoverview Public SSH client API for the Cloudflare Workers runtime.
+ *
+ * Open a stateful {@link SshSession} with {@link connect} (usable via `await using`), or
+ * run a single command with the {@link exec} one-shot. All transport, key exchange,
+ * authentication, and channel handling sit behind this surface; the only runtime
+ * dependency is the private core socket.
+ *
+ * Supported algorithms: curve25519-sha256 / ecdh-sha2-nistp256 key exchange; Ed25519,
+ * ECDSA-P256, and RSA-SHA2 host/user keys; aes-gcm@openssh.com, chacha20-poly1305@openssh.com,
+ * and aes-ctr+hmac-sha2 ciphers. chacha20-poly1305 is assembled from @noble/ciphers since
+ * Workers WebCrypto lacks it.
+ *
+ * @example
+ * ```typescript
+ * import { exec } from 'edgeport/ssh';
+ *
+ * const { stdout, code } = await exec({
+ *   hostname: 'example.com',
+ *   username: 'deploy',
+ *   privateKey: { pem: PRIVATE_KEY_PEM },
+ *   command: 'uname -a'
+ * });
+ * console.log(code, new TextDecoder().decode(stdout));
+ * ```
+ *
+ * @author Gregory Mitchell
+ * @since 1.0.0
+ */
+import { type KeyboardPrompt } from '../auth/index.js';
+import type { AlgorithmPrefs } from '../kex/kexinit.js';
+import { type ChannelExit, type SshPtyOptions } from './connection.js';
+import { type HostKeyVerifier } from './transport/transport.js';
+export type { KeyboardPrompt } from '../auth/index.js';
+export { TerminalMode } from '../constants.js';
+export type { ChannelExit, SshPtyOptions, SshTerminalModes } from './connection.js';
+export type { HostKeyVerifier } from './transport/transport.js';
+/** Per-connection algorithm preference overrides. */
+export type SshAlgorithmPrefs = AlgorithmPrefs;
+/** Options for {@link connect} and {@link exec}. */
+export interface SshConnectOptions {
+    /** Host to connect to. */
+    hostname: string;
+    /** TCP port (default 22). */
+    port?: number;
+    /** Login username. */
+    username: string;
+    /** Password for password authentication. */
+    password?: string;
+    /** Private key for publickey authentication (PKCS8 PEM or an extractable CryptoKey). */
+    privateKey?: {
+        pem: string;
+        passphrase?: string;
+    } | CryptoKey;
+    /** Callback answering keyboard-interactive prompts. */
+    onKeyboardInteractive?: (prompts: KeyboardPrompt[]) => Promise<string[]>;
+    /** Host-key pinning hook (TOFU if omitted; the host signature is always verified). */
+    hostKey?: HostKeyVerifier;
+    /** Algorithm preference overrides (e.g. to force a cipher). */
+    algorithms?: SshAlgorithmPrefs;
+    /** Connect timeout in milliseconds. */
+    timeoutMs?: number;
+    /** Auto re-exchange keys after roughly this many bytes (default 1 GiB; 0 disables). */
+    rekeyThresholdBytes?: number;
+}
+/** The result of running a command to completion. */
+export interface ExecResult {
+    /** Raw standard-output bytes. */
+    stdout: Uint8Array;
+    /** Raw standard-error bytes. */
+    stderr: Uint8Array;
+    /** The command's exit status (0 on success). */
+    code: number;
+    /**
+     * {@link stdout} decoded as UTF-8, for the common text-output case so callers do not build a
+     * `TextDecoder` themselves. The raw bytes remain on {@link stdout}.
+     *
+     * @since 1.0.4
+     */
+    stdoutText: string;
+    /**
+     * {@link stderr} decoded as UTF-8. The raw bytes remain on {@link stderr}.
+     *
+     * @since 1.0.4
+     */
+    stderrText: string;
+    /**
+     * Splits {@link stdoutText} into lines (a single trailing newline is dropped, so a clean
+     * one-line output yields exactly one entry). The basis for the line accessors below.
+     *
+     * @returns The stdout lines.
+     * @since 1.0.4
+     */
+    lines(): string[];
+    /**
+     * The first line of stdout, or `''` if there was no output.
+     *
+     * @returns The first line.
+     * @since 1.0.4
+     */
+    firstLine(): string;
+    /**
+     * The last line of stdout, or `''` if there was no output - handy for commands whose result is
+     * the final line (e.g. `id -u`, `hostname`).
+     *
+     * @returns The last line.
+     * @since 1.0.4
+     */
+    lastLine(): string;
+    /**
+     * The stdout line at `index` (0-based; a negative index counts from the end, like `Array.at`),
+     * or `undefined` if out of range.
+     *
+     * @param index - The line index.
+     * @returns The line, or `undefined`.
+     * @since 1.0.4
+     */
+    lineAt(index: number): string | undefined;
+    /**
+     * The first `n` lines of stdout (fewer if there are fewer).
+     *
+     * @param n - How many leading lines to take.
+     * @returns Up to `n` lines from the start.
+     * @since 1.0.4
+     */
+    firstLines(n: number): string[];
+    /**
+     * The last `n` lines of stdout (fewer if there are fewer).
+     *
+     * @param n - How many trailing lines to take.
+     * @returns Up to `n` lines from the end.
+     * @since 1.0.4
+     */
+    lastLines(n: number): string[];
+}
+/**
+ * A live duplex channel (interactive shell or subsystem).
+ *
+ * Reading drives the channel's flow control (RFC 4254 section 5.2): each stream buffers up to
+ * one receive window (2 MiB) of unread data, and once one is that far behind the server is left
+ * to pause until it is read. Read both streams, or `cancel()` the one you do not need so its
+ * data is dropped instead.
+ */
+export interface SshChannelHandle extends AsyncDisposable {
+    /**
+     * Bytes the remote side writes to stdout (and stderr too, on a pseudo-terminal); reading
+     * them lets the server send more.
+     */
+    readonly stdout: ReadableStream<Uint8Array>;
+    /** Bytes the remote side writes to stderr; read or `cancel()` it, as unread stderr also holds the server back. */
+    readonly stderr: ReadableStream<Uint8Array>;
+    /**
+     * Writes to the channel's stdin. A string is UTF-8 encoded, so callers do not build a
+     * `TextEncoder`; pass a {@link Uint8Array} for binary input.
+     *
+     * @param data - The stdin data (string or bytes).
+     */
+    write(data: Uint8Array | string): Promise<void>;
+    /** Signals end of input (closes the remote stdin). */
+    eof(): Promise<void>;
+    /** Resolves when the channel closes, with the exit status if the server sent one. */
+    readonly exit: Promise<ChannelExit>;
+    /** Closes the channel. */
+    close(): Promise<void>;
+}
+/**
+ * The channel handle {@link SshSession.shell} and {@link SshSession.execStream} return: a
+ * {@link SshChannelHandle} that can also report terminal size changes when it carries a
+ * pseudo-terminal.
+ *
+ * @since 1.2.0
+ */
+export interface SshTerminalHandle extends SshChannelHandle {
+    /**
+     * Tells the server the terminal changed size (an RFC 4254 section 6.7 `window-change`), so
+     * the remote pty is resized and its programs receive `SIGWINCH`. It only has an effect on a
+     * channel opened with a `pty`; servers ignore it otherwise. No reply is awaited, and nothing
+     * is sent once the channel is closing.
+     *
+     * @param cols - Width in character columns.
+     * @param rows - Height in rows.
+     * @param width - Width in pixels (default 0, which leaves it unspecified).
+     * @param height - Height in pixels (default 0, which leaves it unspecified).
+     * @returns Nothing once the request is sent.
+     * @throws {ProtocolError} If a size is not an integer from 0 to 4294967295.
+     * @since 1.2.0
+     * @example
+     * ```typescript
+     * await using shell = await ssh.shell({ pty: { cols: 80, rows: 24 } });
+     * await shell.resize(120, 40); // e.g. from xterm.js onResize
+     * ```
+     */
+    resize(cols: number, rows: number, width?: number, height?: number): Promise<void>;
+}
+/** A stateful SSH session. */
+export interface SshSession extends AsyncDisposable {
+    /** Runs a command and resolves with its captured output and exit code. */
+    exec(command: string): Promise<ExecResult>;
+    /**
+     * Opens an interactive shell channel.
+     *
+     * By default no terminal is requested, so the shell reads plain stdin and prints no prompt.
+     * Pass `pty` to request a pseudo-terminal first (an RFC 4254 section 6.2 `pty-req`), which
+     * gives prompts, echo, line editing, job control, and full-screen programs - what a browser
+     * terminal such as xterm.js drives. Report later size changes with
+     * {@link SshTerminalHandle.resize}.
+     *
+     * @param opts - `pty` (since 1.2.0) requests a pseudo-terminal: `true` for the
+     *   {@link SshPtyOptions} defaults (`xterm-256color`, 80x24), or the settings to use.
+     * @returns The live channel handle.
+     * @throws {ConnectionError} If the channel cannot be opened.
+     * @throws {ProtocolError} If the server rejects the pty or shell request, or a pty setting is
+     *   out of range.
+     * @since 1.0.0
+     * @example
+     * ```typescript
+     * await using ssh = await connect({ hostname: 'h', username: 'u', password: 'p' });
+     * await using shell = await ssh.shell({ pty: { term: 'xterm-256color', cols: 120, rows: 40 } });
+     * await shell.write('top\n');
+     * await shell.resize(160, 50); // the terminal grew
+     * ```
+     */
+    shell(opts?: {
+        pty?: boolean | SshPtyOptions;
+    }): Promise<SshTerminalHandle>;
+    /**
+     * Runs a command on a fresh session channel and returns the live duplex handle without
+     * waiting for it to finish, so you can stream `write()` to its stdin, read `stdout`/
+     * `stderr` as they arrive, and `await` its `exit`. Use this when you need to interact
+     * with the command (feed it stdin, react to partial output) rather than just collect a
+     * final result - {@link exec} is the collect-to-completion shortcut over this.
+     *
+     * Pass `pty` to run the command on a pseudo-terminal, like `ssh -t host command`; the
+     * terminal then merges stderr into stdout.
+     *
+     * @param command - The command line to run (interpreted by the remote login shell).
+     * @param opts - `pty` (since 1.2.0) requests a pseudo-terminal first, as for {@link shell}.
+     * @returns The live channel handle.
+     * @throws {ConnectionError} If the channel cannot be opened.
+     * @throws {ProtocolError} If the server rejects the pty or exec request, or a pty setting is
+     *   out of range.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await using ssh = await connect({ hostname: 'h', username: 'u', password: 'p' });
+     * await using ch = await ssh.execStream('cat'); // echoes stdin back on stdout
+     * await ch.write(new TextEncoder().encode('hello\n'));
+     * await ch.eof();
+     * const reader = ch.stdout.getReader();
+     * const { value } = await reader.read();
+     * console.log(new TextDecoder().decode(value)); // "hello"
+     * await ch.exit;
+     * ```
+     */
+    execStream(command: string, opts?: {
+        pty?: boolean | SshPtyOptions;
+    }): Promise<SshTerminalHandle>;
+    /** Opens a subsystem channel (e.g. `sftp`). */
+    subsystem(name: string): Promise<SshChannelHandle>;
+    /**
+     * Opens a `direct-tcpip` tunnel: the server connects to `host:port` on your behalf and
+     * pipes the bytes back over a duplex channel (the `-L`-style reach-through). Use it to
+     * reach a service - a database, an internal API - that sits behind an SSH bastion.
+     *
+     * @param host - The target host the server should connect to.
+     * @param port - The target port.
+     * @returns A duplex channel: `stdout` is inbound bytes, `write()` sends outbound.
+     * @throws {ConnectionError} If the server refuses the forward (e.g. policy/host unreachable).
+     * @since 1.0.0
+     * @example
+     * ```typescript
+     * await using ssh = await connect({ hostname: 'bastion', username: 'u', password: p });
+     * await using pg = await ssh.forwardOut('10.0.0.5', 5432); // reach internal Postgres
+     * await pg.write(startupPacket);
+     * for await (const chunk of pg.stdout) handle(chunk);
+     * ```
+     */
+    forwardOut(host: string, port: number): Promise<SshChannelHandle>;
+    /** Forces a key re-exchange now; resolves when new keys are installed. */
+    rekey(): Promise<void>;
+    /**
+     * Runs a command, decodes its stdout as UTF-8, and returns it. Throws when the command
+     * exits nonzero, putting the exit code and the decoded stderr in the error message.
+     *
+     * The command is interpreted by the remote login shell, so quote/escape it yourself if
+     * it interpolates untrusted values (the typed helpers like {@link mkdirp} do this for
+     * you via single-quote wrapping).
+     *
+     * The typed helpers ({@link mkdirp}/{@link rm}/{@link chmod}/{@link stat}/{@link df}/
+     * {@link which}/{@link readTextFile}/{@link writeTextFile}/{@link spawnDetached}) assume a
+     * POSIX shell, so they work against Linux, macOS, and other Unix remotes (`stat` and
+     * `spawnDetached` handle the GNU/BSD differences). For a Windows (`cmd.exe`/PowerShell) or
+     * other non-POSIX remote, use `run`/`exec`/`execStream` directly with native commands.
+     *
+     * @param command - The command line to run.
+     * @param opts - `trim` strips leading/trailing whitespace from stdout (default `true`).
+     * @returns The command's decoded stdout.
+     * @throws {ProtocolError} If the command exits with a nonzero code.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await using ssh = await connect({ hostname: 'h', username: 'u', password: 'p' });
+     * const host = await ssh.run('hostname');
+     * ```
+     */
+    run(command: string, opts?: {
+        trim?: boolean;
+    }): Promise<string>;
+    /**
+     * Runs a command and reports whether it succeeded (exit code `0`). Never throws on a
+     * nonzero exit - that maps to `false` - so it reads cleanly as a predicate.
+     *
+     * @param command - The command line to run.
+     * @returns `true` if the command exited `0`, else `false`.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * if (await ssh.test('command -v docker')) console.log('docker present');
+     * ```
+     */
+    test(command: string): Promise<boolean>;
+    /**
+     * Reports whether a filesystem path exists (runs `test -e` on the quoted path).
+     *
+     * @param path - The path to check.
+     * @returns `true` if the path exists, else `false`.
+     * @since 1.0.2
+     */
+    exists(path: string): Promise<boolean>;
+    /**
+     * Creates a directory and any missing parents (`mkdir -p`).
+     *
+     * @param path - The directory to create.
+     * @param opts - `mode` sets the octal permission bits (passed as `mkdir -m`).
+     * @returns Nothing on success.
+     * @throws {ProtocolError} If `mkdir` exits nonzero.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await ssh.mkdirp('/srv/app/releases', { mode: 0o755 });
+     * ```
+     */
+    mkdirp(path: string, opts?: {
+        mode?: number;
+    }): Promise<void>;
+    /**
+     * Removes one or more paths (`rm`). Each target is checked by an internal guard that
+     * refuses empty, `/`, `~`, `.`, and `..`, then the paths are passed after `--` so a
+     * leading-dash name cannot be read as a flag.
+     *
+     * @param path - A path or array of paths to remove.
+     * @param opts - `recursive` adds `-r`; `force` adds `-f`.
+     * @returns Nothing on success.
+     * @throws {ProtocolError} If any target is a refused dangerous path, or `rm` exits nonzero.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await ssh.rm('/tmp/build', { recursive: true, force: true });
+     * ```
+     */
+    rm(path: string | string[], opts?: {
+        recursive?: boolean;
+        force?: boolean;
+    }): Promise<void>;
+    /**
+     * Changes permission bits on one or more paths (`chmod`). A numeric `mode` is rendered
+     * as octal; a string mode (e.g. `'u+x'`) is passed through. Paths follow `--`.
+     *
+     * @param path - A path or array of paths.
+     * @param mode - Numeric mode (rendered octal) or a symbolic/string mode.
+     * @param opts - `recursive` adds `-R`.
+     * @returns Nothing on success.
+     * @throws {ProtocolError} If `chmod` exits nonzero.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await ssh.chmod('/srv/app/run.sh', 0o755);
+     * ```
+     */
+    chmod(path: string | string[], mode: number | string, opts?: {
+        recursive?: boolean;
+    }): Promise<void>;
+    /**
+     * Stats a single path. Portable across GNU (Linux) `stat -c` and BSD (macOS) `stat -f`:
+     * it tries the GNU form and falls back to the BSD form, then normalizes both.
+     *
+     * @param path - The path to stat.
+     * @returns Size in bytes, numeric `mode` (the full `st_mode`), `mtime` in epoch seconds,
+     *   and `isDirectory`/`isSymlink` flags.
+     * @throws {ProtocolError} If `stat` exits nonzero (e.g. the path does not exist).
+     * @since 1.0.2
+     */
+    stat(path: string): Promise<{
+        size: number;
+        mode: number;
+        mtime: number;
+        isDirectory: boolean;
+        isSymlink: boolean;
+    }>;
+    /**
+     * Reports filesystem usage via `df -Pk` (POSIX 1K-block columns).
+     *
+     * @param path - Optional path to limit the report to its filesystem.
+     * @returns One row per filesystem with sizes in kibibytes and the use percentage.
+     * @throws {ProtocolError} If `df` exits nonzero.
+     * @since 1.0.2
+     */
+    df(path?: string): Promise<{
+        filesystem: string;
+        sizeKb: number;
+        usedKb: number;
+        availKb: number;
+        usePercent: number;
+        mountedOn: string;
+    }[]>;
+    /**
+     * Resolves the path of an executable on the remote `PATH` (`command -v`).
+     *
+     * @param name - The command/executable name to look up.
+     * @returns The resolved path, or `null` if not found.
+     * @since 1.0.2
+     */
+    which(name: string): Promise<string | null>;
+    /**
+     * Reads a text file (`cat`) and returns its contents undecorated (no trimming).
+     *
+     * @param path - The file to read.
+     * @returns The file's contents decoded as UTF-8.
+     * @throws {ProtocolError} If `cat` exits nonzero (e.g. the file does not exist).
+     * @since 1.0.2
+     */
+    readTextFile(path: string): Promise<string>;
+    /**
+     * Writes text to a file by streaming the bytes to `cat`'s stdin, so the payload is never
+     * shell-quoted. Truncates by default; `append` appends instead (`cat >>`).
+     *
+     * @param path - The file to write.
+     * @param content - The text to write (UTF-8 encoded onto stdin).
+     * @param opts - `append` appends rather than truncating.
+     * @returns Nothing on success.
+     * @throws {ProtocolError} If the write command exits nonzero.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await ssh.writeTextFile('/srv/app/.env', 'PORT=8080\n');
+     * ```
+     */
+    writeTextFile(path: string, content: string, opts?: {
+        append?: boolean;
+    }): Promise<void>;
+    /**
+     * Launches a command detached so it outlives the SSH channel, with stdin closed and
+     * stdout/stderr redirected (default `/dev/null`). Uses `nohup` (POSIX; works on Linux and
+     * macOS, unlike the Linux-only `setsid`). Returns once the launcher returns; it does not
+     * wait for the spawned process.
+     *
+     * @param command - The command to run in the background.
+     * @param opts - `stdout`/`stderr` redirect targets (default `/dev/null`).
+     * @returns Nothing once the process is launched.
+     * @throws {ProtocolError} If the launcher exits nonzero.
+     * @since 1.0.2
+     * @example
+     * ```typescript
+     * await ssh.spawnDetached('/srv/app/worker', { stdout: '/var/log/worker.log' });
+     * ```
+     */
+    spawnDetached(command: string, opts?: {
+        stdout?: string;
+        stderr?: string;
+    }): Promise<void>;
+    /** Closes the session and underlying transport. */
+    close(): Promise<void>;
+}
+/**
+ * Computes the OpenSSH SHA-256 fingerprint of a raw SSH key blob.
+ *
+ * This is the `SHA256:...` form that `ssh-keygen -l` prints and that servers advertise for
+ * host-key pinning: the base64 (standard alphabet, no `=` padding) of the SHA-256 digest of
+ * the wire-encoded key. Pass the raw key bytes a {@link HostKeyVerifier} receives to derive a
+ * stable fingerprint to compare against a trusted value (trust-on-first-use, then pin).
+ *
+ * @param key - The raw SSH key blob (the bytes handed to {@link HostKeyVerifier.verify}).
+ * @returns The fingerprint string, e.g. `SHA256:n3b0K...` (43 base64 chars after the prefix).
+ * @since 1.0.4
+ * @example
+ * ```typescript
+ * import { connect, fingerprint } from 'edgeport/ssh';
+ *
+ * const session = await connect({
+ * 	hostname: 'box',
+ * 	username: 'u',
+ * 	password: pw,
+ * 	hostKey: {
+ * 		async verify(_type, key) {
+ * 			const fp = await fingerprint(key);
+ * 			return fp === trustedFingerprint; // pin against a stored value
+ * 		}
+ * 	}
+ * });
+ * ```
+ */
+export declare function fingerprint(key: Uint8Array): Promise<string>;
+/**
+ * Opens an SSH session: connects, runs the transport handshake, authenticates, and
+ * returns a session ready for {@link SshSession.exec}, {@link SshSession.shell}, or
+ * {@link SshSession.subsystem}.
+ *
+ * @param opts - Connection and authentication options.
+ * @returns The authenticated session.
+ * @throws {ConnectionError} If the connection or handshake fails.
+ * @throws {AuthError} If authentication is rejected.
+ * @throws {ProtocolError} If negotiation fails (e.g. no common cipher).
+ * @since 1.0.0
+ * @example
+ * ```typescript
+ * import { connect } from 'edgeport/ssh';
+ *
+ * await using ssh = await connect({ hostname: 'h', username: 'u', password: 'p' });
+ * const { stdout } = await ssh.exec('ls -la');
+ * ```
+ */
+export declare function connect(opts: SshConnectOptions): Promise<SshSession>;
+/**
+ * Runs a single command over a fresh connection and returns its output.
+ *
+ * @param opts - Connection options plus the `command` to run.
+ * @returns The command's stdout, stderr, and exit code.
+ * @since 1.0.0
+ * @example
+ * ```typescript
+ * import { exec } from 'edgeport/ssh';
+ * const { stdout, code } = await exec({ hostname: 'h', username: 'u', password: 'p', command: 'whoami' });
+ * ```
+ */
+export declare function exec(opts: SshConnectOptions & {
+    command: string;
+}): Promise<ExecResult>;
+/**
+ * One-shot: connects, runs a command, decodes stdout, and closes the session.
+ *
+ * Throws when the command exits nonzero (message includes the exit code and stderr), the
+ * same as {@link SshSession.run}.
+ *
+ * @param opts - Connect options plus the `command` to run and an optional `trim` flag.
+ * @returns The command's decoded stdout (trimmed unless `trim` is `false`).
+ * @throws {ProtocolError} If the command exits nonzero.
+ * @throws {ConnectionError} If the connection or handshake fails.
+ * @throws {AuthError} If authentication is rejected.
+ * @since 1.0.2
+ * @example
+ * ```typescript
+ * import { run } from 'edgeport/ssh';
+ * const host = await run({ hostname: 'h', username: 'u', password: 'p', command: 'hostname' });
+ * ```
+ */
+export declare function run(opts: SshConnectOptions & {
+    command: string;
+    trim?: boolean;
+}): Promise<string>;
+/**
+ * One-shot: connects, runs a command as a predicate, and closes the session.
+ *
+ * @param opts - Connect options plus the `command` to run.
+ * @returns `true` if the command exited `0`, else `false`.
+ * @throws {ConnectionError} If the connection or handshake fails.
+ * @throws {AuthError} If authentication is rejected.
+ * @since 1.0.2
+ * @example
+ * ```typescript
+ * import { test } from 'edgeport/ssh';
+ * const ok = await test({ hostname: 'h', username: 'u', password: 'p', command: 'command -v git' });
+ * ```
+ */
+export declare function test(opts: SshConnectOptions & {
+    command: string;
+}): Promise<boolean>;
+/**
+ * One-shot: connects, checks whether a path exists, and closes the session.
+ *
+ * @param opts - Connect options plus the `path` to check.
+ * @returns `true` if the path exists, else `false`.
+ * @throws {ConnectionError} If the connection or handshake fails.
+ * @throws {AuthError} If authentication is rejected.
+ * @since 1.0.2
+ * @example
+ * ```typescript
+ * import { exists } from 'edgeport/ssh';
+ * const there = await exists({ hostname: 'h', username: 'u', password: 'p', path: '/etc/hosts' });
+ * ```
+ */
+export declare function exists(opts: SshConnectOptions & {
+    path: string;
+}): Promise<boolean>;
+export { sudo, sudoExec, type SudoOptions } from './sudo.js';
+//# sourceMappingURL=index.d.ts.map
