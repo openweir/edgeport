@@ -4,7 +4,7 @@ import {
 } from "./chunk-fpgcaa8a.js";
 import {
   connect15
-} from "./chunk-eac0y7hy.js";
+} from "./chunk-6tjvrxb7.js";
 import {
   concatBytes2
 } from "./chunk-085ssnfh.js";
@@ -467,4 +467,4 @@ async function _sessionOverChannel2(channel) {
 export { Pkt2, PFlags2, Status2, Attr2, connect14, getFile3, putFile3, _sessionOverChannel2, exports_sftp };
 
 //# debugId=27A330C1B9BCAA1764756E2164756E21
-//# sourceMappingURL=chunk-w5tch1h1.js.map
+//# sourceMappingURL=chunk-jhe6kybh.js.map

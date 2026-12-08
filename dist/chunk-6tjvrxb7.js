@@ -293,9 +293,26 @@ class SshConnection {
   #channels = new Map;
   #nextId = 0;
   #openWaiters = new Map;
+  #keepalive;
+  #unanswered = 0;
   constructor(transport) {
     this.transport = transport;
     this.#runPump();
+  }
+  _keepAlive(intervalMs, countMax) {
+    this.#keepalive = setInterval(() => {
+      if (this.#unanswered >= countMax) {
+        this.#stopKeepAlive();
+        this.transport.close().catch(() => {});
+        return;
+      }
+      this.#unanswered++;
+      this._send(new SshWriter2().byte(Msg.GLOBAL_REQUEST).string("keepalive@openssh.com").boolean(true).bytes()).catch(() => {});
+    }, intervalMs);
+  }
+  #stopKeepAlive() {
+    clearInterval(this.#keepalive);
+    this.#keepalive = undefined;
   }
   _send(payload) {
     return this.transport.sendData(payload);
@@ -310,6 +327,7 @@ class SshConnection {
         await this.#dispatch(p);
       }
     } catch (err) {
+      this.#stopKeepAlive();
       for (const ch of this.#channels.values())
         ch._fail(err);
       for (const w of this.#openWaiters.values())
@@ -386,6 +404,10 @@ class SshConnection {
         break;
       case Msg.GLOBAL_REQUEST:
         await this.transport.send(new SshWriter2().byte(Msg.REQUEST_FAILURE).bytes());
+        break;
+      case Msg.REQUEST_SUCCESS:
+      case Msg.REQUEST_FAILURE:
+        this.#unanswered = 0;
         break;
       default:
         break;
@@ -879,7 +901,10 @@ async function connect15(opts) {
     await transport.close().catch(() => {});
     throw err;
   }
-  return new Session2(new SshConnection(transport));
+  const connection = new SshConnection(transport);
+  if (opts.keepaliveIntervalMs && opts.keepaliveIntervalMs > 0)
+    connection._keepAlive(opts.keepaliveIntervalMs, opts.keepaliveCountMax ?? 3);
+  return new Session2(connection);
 }
 async function exec2(opts) {
   const session = await connect15(opts);
@@ -916,5 +941,5 @@ async function exists2(opts) {
 
 export { sudo2, sudoExec2, _makeExecResult2, collect2, fingerprint2, Session2, connect15, exec2, run2, test2, exists2, exports_ssh };
 
-//# debugId=420F2BBBE7311F1664756E2164756E21
-//# sourceMappingURL=chunk-eac0y7hy.js.map
+//# debugId=5F968E97EDBA961E64756E2164756E21
+//# sourceMappingURL=chunk-6tjvrxb7.js.map
